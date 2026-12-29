@@ -5,7 +5,19 @@ It allows using streamdecks without the official software so you can use it with
 
 ## Currently supported Streamdecks
 
-- Streamdeck Mk.2
+| Model | USB product IDs | Keys | Key images |
+| --- | --- | --- | --- |
+| Stream Deck Mk.2 (including Scissor) | `0080`, `00a5` | 15 | 72 × 72 JPEG |
+| Stream Deck Original V2 | `006d` | 15 | 72 × 72 JPEG |
+| Stream Deck XL and XL V2 | `006c`, `008f` | 32 | 96 × 96 JPEG |
+| Stream Deck Mini, Mini Mk.2 and Discord edition | `0063`, `0090`, `00b3` | 6 | 80 × 80 BMP |
+
+`SDSystem` detects the model and scales icons to fit its keys. Use
+`SDUserApp.get_usable_keys()` to adapt an app to the connected deck. Key 0
+is reserved for the back button inside an app.
+
+On the Mini, the standby timeout is stored locally only. The new models
+have been tested with simulated HID reports. Physical device feedback is welcome.
 
 ## Installing
 
@@ -54,6 +66,8 @@ Adding support for other Streamdecks is greatly appreciated but feel free to pro
 
 ## Using this software with Linux (Linux udev rules)
 
+The example below uses the Mk.2 product ID. For other models, replace
+`0080` in both rules containing `idProduct` with the product ID from the table above.
 Create a `/etc/udev/rules.d/50-elgato.rules` file with the following content:
 
 ```rules
