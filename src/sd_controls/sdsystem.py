@@ -14,7 +14,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 import sd_controls
 from sd_controls.sprites import Sprites
-from sd_controls.streamdeck import StreamDeck, StreamDeckMk2
+from sd_controls.streamdeck import StreamDeck, StreamDeckMini, StreamDeckMk2, StreamDeckOriginalV2, StreamDeckXL
 
 _LIB_PATH = Path(__file__).parent
 _FONT_PATH = _LIB_PATH / "fonts"
@@ -166,7 +166,16 @@ class SDSystem:
 
     @staticmethod
     def find_streamdecks() -> list[StreamDeck]:
-        streamdeck_map = {StreamDeckMk2._PID: StreamDeckMk2}
+        streamdeck_map = {
+            StreamDeckMk2._PID: StreamDeckMk2,
+            0x00A5: StreamDeckMk2,  # Scissor switches
+            StreamDeckOriginalV2._PID: StreamDeckOriginalV2,
+            StreamDeckXL._PID: StreamDeckXL,
+            0x008F: StreamDeckXL,  # XL V2
+            StreamDeckMini._PID: StreamDeckMini,
+            0x0090: StreamDeckMini,  # Mini Mk.2
+            0x00B3: StreamDeckMini,  # Discord edition
+        }
 
         decks = []
 

@@ -3,14 +3,15 @@ import io
 import sys
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from PIL import Image
 
 # Hardware behavior is tested through a fake HID device; no native library is needed.
 with patch.dict(sys.modules, {"hid": SimpleNamespace(HIDException=OSError, Device=object)}):
+    from sd_controls import sdsystem
     from sd_controls.sdsystem import Orientation, SDSystem, _SDApp
-    from sd_controls.streamdeck import StreamDeck, StreamDeckMk2
+    from sd_controls.streamdeck import StreamDeck, StreamDeckMini, StreamDeckMk2, StreamDeckOriginalV2, StreamDeckXL
 
 
 class FakeDeck(StreamDeck):
@@ -86,6 +87,93 @@ class SystemTests(unittest.TestCase):
 
 
 class DeckTests(unittest.TestCase):
+    @patch.object(sdsystem, "hid")
+    def test_discovery_selects_only_supported_elgato_devices(self, hid):
+        models = {
+            0x0080: StreamDeckMk2,
+            0x00A5: StreamDeckMk2,
+            0x006D: StreamDeckOriginalV2,
+            0x006C: StreamDeckXL,
+            0x008F: StreamDeckXL,
+            0x0063: StreamDeckMini,
+            0x0090: StreamDeckMini,
+            0x00B3: StreamDeckMini,
+        }
+        hid.enumerate.return_value = [
+            {"vendor_id": 0x0FD9, "product_id": pid, "path": bytes([pid])} for pid in models
+        ] + [
+            {"vendor_id": 0x1234, "product_id": 0x0063, "path": b"other"},
+            {"vendor_id": 0x0FD9, "product_id": 0x0060, "path": b"unsupported"},
+        ]
+        decks = SDSystem.find_streamdecks()
+        self.assertEqual([type(deck) for deck in decks], list(models.values()))
+        self.assertEqual(hid.Device.call_args_list, [call(path=bytes([pid])) for pid in models])
+
+    def test_model_key_reports_and_last_key(self):
+        for model, count, offset in (
+            (StreamDeckMini, 6, 1),
+            (StreamDeckOriginalV2, 15, 4),
+            (StreamDeckMk2, 15, 4),
+            (StreamDeckXL, 32, 4),
+        ):
+            with self.subTest(model=model):
+                device = Mock()
+                deck = model(device)
+                self.assertEqual(deck.get_key_count(), count)
+                report = b"\x01" * offset + bytes(count - 1) + b"\x01"
+                device.read.side_effect = [report[:-1], report + b"\x01"]
+                self.assertIsNone(deck._get_data())
+                self.assertEqual(deck._get_data(), [False] * (count - 1) + [True])
+                self.assertFalse(deck.set_key_image(count, Image.new("RGB", (72, 72))))
+                device.write.assert_not_called()
+
+    def test_mini_bitmap_packets_and_orientation(self):
+        image = Image.new("RGBA", (80, 80))
+        image.putpixel((10, 20), (255, 0, 0, 255))
+        for orientation, key_id, pixel in (
+            (Orientation.DEFAULT, 6, (20, 10)),
+            (Orientation.FLIPPED_180, 1, (59, 69)),
+        ):
+            with self.subTest(orientation=orientation):
+                device = Mock()
+                system = SDSystem(orientation, deck=StreamDeckMini(device))
+                self.addCleanup(system.close)
+                self.assertTrue(system.set_key(5, image))
+                packets = [c.args[0] for c in device.write.call_args_list]
+                self.assertEqual(len(packets), 20)
+                for page, packet in enumerate(packets):
+                    self.assertEqual(len(packet), 1024)
+                    self.assertEqual(packet[:16], bytes([2, 1, page, 0, page == 19, key_id]) + bytes(10))
+                payload = b"".join(packet[16:] for packet in packets)
+                bitmap_length = 54 + 80 * 80 * 3
+                self.assertEqual(int.from_bytes(payload[2:6], "little"), bitmap_length)
+                self.assertEqual(payload[bitmap_length:], bytes(len(payload) - bitmap_length))
+                with Image.open(io.BytesIO(payload)) as bitmap:
+                    self.assertEqual(bitmap.format, "BMP")
+                    self.assertEqual(bitmap.size, (80, 80))
+                    self.assertEqual(bitmap.getpixel(pixel), (255, 0, 0))
+
+    def test_mini_brightness_and_timeout(self):
+        device = Mock()
+        deck = StreamDeckMini(device)
+        deck.set_brightness(50)
+        deck.set_standby_timeout(30)
+        self.assertEqual(deck.get_brightness(), 50)
+        self.assertEqual(deck.get_standby_timeout(), 30)
+        device.send_feature_report.assert_called_once_with(b"\x05\x55\xaa\xd1\x01\x32" + bytes(11))
+
+    def test_jpeg_deck_feature_reports(self):
+        for model in (StreamDeckMk2, StreamDeckOriginalV2, StreamDeckXL):
+            with self.subTest(model=model):
+                device = Mock()
+                deck = model(device)
+                deck.set_brightness(50)
+                deck.set_standby_timeout(300)
+                self.assertEqual(
+                    device.send_feature_report.call_args_list,
+                    [call(b"\x03\x08\x32" + bytes(29)), call(b"\x03\x0d\x2c\x01")],
+                )
+
     def test_initial_timeout(self):
         self.assertEqual(FakeDeck().get_standby_timeout(), 0)
 
@@ -102,15 +190,19 @@ class DeckTests(unittest.TestCase):
         self.assertIsNone(StreamDeckMk2(device)._get_data())
 
     def test_rgba_image_encoded_and_packet_padded(self):
-        device = Mock()
-        deck = StreamDeckMk2(device)
-        self.assertTrue(deck.set_key_image(0, Image.new("RGBA", (70, 70))))
-        packets = [call.args[0] for call in device.write.call_args_list]
-        self.assertTrue(all(len(packet) == 1024 for packet in packets))
-        self.assertEqual(packets[-1][3], 1)
-        payload = b"".join(packet[8 : 8 + int.from_bytes(packet[4:6], "little")] for packet in packets)
-        with Image.open(io.BytesIO(payload)) as image:
-            self.assertEqual(image.mode, "RGB")
+        for model, key, size in ((StreamDeckMk2, 14, 72), (StreamDeckOriginalV2, 14, 72), (StreamDeckXL, 31, 96)):
+            with self.subTest(model=model):
+                device = Mock()
+                deck = model(device)
+                self.assertTrue(deck.set_key_image(key, Image.new("RGBA", (70, 70))))
+                packets = [c.args[0] for c in device.write.call_args_list]
+                self.assertTrue(all(len(packet) == 1024 for packet in packets))
+                self.assertEqual(packets[-1][:4], bytes([2, 7, key, 1]))
+                payload = b"".join(packet[8 : 8 + int.from_bytes(packet[4:6], "little")] for packet in packets)
+                with Image.open(io.BytesIO(payload)) as image:
+                    self.assertEqual(image.format, "JPEG")
+                    self.assertEqual(image.mode, "RGB")
+                    self.assertEqual(image.size, (size, size))
 
     def test_invalid_hardware_key_does_not_write(self):
         device = Mock()

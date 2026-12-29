@@ -75,6 +75,8 @@ class HardwareStreamDeck(StreamDeck):
     _KEY_DATA_OFFSET: int = 0
     _IMAGE_CMD_HEADER_LENGTH: int = 0
     _IMAGE_CMD_MAX_PAYLOAD_LENGTH: int = 0
+    _IMAGE_FORMAT: str = "JPEG"
+    _IMAGE_TRANSFORM: Image.Transpose | None = None
 
     def __init__(self, device: hid.Device, read_interval: int = 1, buffer_size: int = 1024) -> None:
         super().__init__()
@@ -106,7 +108,11 @@ class HardwareStreamDeck(StreamDeck):
         max_payload_length = self._IMAGE_CMD_MAX_PAYLOAD_LENGTH
 
         img_byte_buffer = io.BytesIO()
-        image.convert("RGB").save(img_byte_buffer, format="JPEG")
+        if self._ICON_SIZE and image.size != (self._ICON_SIZE, self._ICON_SIZE):
+            image = image.resize((self._ICON_SIZE, self._ICON_SIZE), Image.Resampling.LANCZOS)
+        if self._IMAGE_TRANSFORM is not None:
+            image = image.transpose(self._IMAGE_TRANSFORM)
+        image.convert("RGB").save(img_byte_buffer, format=self._IMAGE_FORMAT)
         img_bytes = img_byte_buffer.getvalue()
 
         package = 0
@@ -138,13 +144,10 @@ class HardwareStreamDeck(StreamDeck):
         return True
 
 
-class StreamDeckMk2(HardwareStreamDeck):
-    _PID: int = 0x0080
-    _ICON_SIZE: int = 70
-    _KEY_COUNT: int = 15
+class _JPEGStreamDeck(HardwareStreamDeck):
     _KEY_DATA_OFFSET: int = 4
     _IMAGE_CMD_HEADER_LENGTH: int = 8
-    _IMAGE_CMD_MAX_PAYLOAD_LENGTH: int = 1016
+    _IMAGE_CMD_MAX_PAYLOAD_LENGTH: int = 1024 - _IMAGE_CMD_HEADER_LENGTH
 
     def __init__(self, device: hid.Device, read_interval: int = 1, buffer_size: int = 512) -> None:
         super().__init__(device, read_interval, buffer_size)
@@ -182,3 +185,46 @@ class StreamDeckMk2(HardwareStreamDeck):
                 package_index >> 8,
             ]
         )
+
+
+class StreamDeckMk2(_JPEGStreamDeck):
+    _PID: int = 0x0080
+    _ICON_SIZE: int = 72
+    _KEY_COUNT: int = 15
+
+
+class StreamDeckOriginalV2(_JPEGStreamDeck):
+    _PID: int = 0x006D
+    _ICON_SIZE: int = 72
+    _KEY_COUNT: int = 15
+
+
+class StreamDeckXL(_JPEGStreamDeck):
+    _PID: int = 0x006C
+    _ICON_SIZE: int = 96
+    _KEY_COUNT: int = 32
+
+
+class StreamDeckMini(HardwareStreamDeck):
+    _PID: int = 0x0063
+    _ICON_SIZE: int = 80
+    _KEY_COUNT: int = 6
+    _KEY_DATA_OFFSET: int = 1
+    _IMAGE_CMD_HEADER_LENGTH: int = 16
+    _IMAGE_CMD_MAX_PAYLOAD_LENGTH: int = 1024 - _IMAGE_CMD_HEADER_LENGTH
+    _IMAGE_FORMAT: str = "BMP"
+    # SDSystem supplies images rotated 180 degrees by default. The Mini needs
+    # a main-diagonal transpose instead, so reflect that input across the other diagonal.
+    _IMAGE_TRANSFORM = Image.Transpose.TRANSVERSE
+
+    def set_brightness(self, percentage: int) -> None:
+        super().set_brightness(percentage)
+        command = bytes([0x05, 0x55, 0xAA, 0xD1, 0x01, percentage]) + bytes(11)
+        self._device.send_feature_report(command)
+
+    def _get_send_image_command_header(
+        self, key: int, is_last_package: bool, payload_length: int, package_index: int
+    ) -> bytes:
+        # Mini reports use one-based keys and zero-based pages, with no length field.
+        header = bytes([0x02, 0x01, package_index, 0, is_last_package, key + 1])
+        return header.ljust(self._IMAGE_CMD_HEADER_LENGTH, b"\0")
